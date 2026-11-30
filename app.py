@@ -185,9 +185,11 @@ def admin(msg: str = "", _=Depends(auth)):
             paid = r["status"] == "paid"
             o.append(f"<tr><td>{esc(r['room'])}</td><td>{esc(r['name'])}</td><td>{N(r['total'])}</td><td>{esc(r['remark'] or '')}</td>"
                      f"<td>{'ผูกแล้ว' if r['bound'] else '-'}</td><td>{'ชำระแล้ว' if paid else ('ส่งแล้ว' if r['sent_at'] else 'ยังไม่ส่ง')}</td><td>"
-                     + (f"<form method=post action=/admin/unpay/{r['id']} onsubmit=\"return confirm('ย้อนสถานะเป็นยังไม่ชำระ?')\"><button>ย้อนสถานะ</button></form>" if paid
+                     + (f"<form method=post action=/admin/receipt/{r['id']} style=display:inline><button>ส่งใบเสร็จ</button></form> "
+                        f"<form method=post action=/admin/unpay/{r['id']} onsubmit=\"return confirm('ย้อนสถานะเป็นยังไม่ชำระ?')\"><button>ย้อนสถานะ</button></form>" if paid
                         else f"<form method=post action=/admin/send1/{r['id']} style=display:inline><button>{'ส่งซ้ำ' if r['sent_at'] else 'ส่งใบแจ้งหนี้'}</button></form> "
-                           f"<form method=post action=/admin/paid/{r['id']} style=display:inline><button>รับชำระ+ส่งใบเสร็จ</button></form>") + "</td></tr>")
+                           f"<form method=post action=/admin/paid/{r['id']} style=display:inline><button>รับชำระ+ส่งใบเสร็จ</button></form> "
+                           f"<form method=post action=/admin/paid_quiet/{r['id']} style=display:inline onsubmit=\"return confirm('บันทึกรับชำระโดยไม่ส่งใบเสร็จ?')\"><button>รับชำระ (ไม่ส่งใบเสร็จ)</button></form>") + "</td></tr>")
         o.append("</table>")
     return page("".join(o))
 
@@ -291,16 +293,29 @@ async def send1(iid: int, _=Depends(auth)):
     if not n and not bad: return back(f"ห้อง {inv['room']} ยังไม่มีผู้ผูกไลน์ ไม่ได้ส่ง")
     return back(f"ส่งใบแจ้งหนี้ห้อง {inv['room']} {n} ข้อความ" + (f" ส่งไม่สำเร็จ {bad}" if bad else ""))
 
-async def do_paid(con, iid):
+async def do_paid(con, iid, send=True):
     inv = con.execute("select * from invoices where id=?", (iid,)).fetchone()
     if inv["status"] == "paid": return f"ห้อง {inv['room']} ชำระแล้ว ไม่ได้ส่งใบเสร็จซ้ำ"
     con.execute("update invoices set status='paid', paid_at=? where id=?", (today_th(), iid)); con.commit()
+    if not send: return f"บันทึกรับชำระห้อง {inv['room']} แล้ว (ไม่ได้ส่งใบเสร็จ)"
     n, bad = await send_to_room(con, inv, flex_receipt(inv))
     return f"บันทึกรับชำระห้อง {inv['room']} ส่งใบเสร็จ {n} ข้อความ" + (f" ส่งไม่สำเร็จ {bad}" if bad else "")
 
 @app.post("/admin/paid/{iid}")
 async def paid(iid: int, _=Depends(auth)):
     return back(await do_paid(db(), iid))
+
+@app.post("/admin/paid_quiet/{iid}")
+async def paid_quiet(iid: int, _=Depends(auth)):
+    return back(await do_paid(db(), iid, send=False))
+
+@app.post("/admin/receipt/{iid}")
+async def receipt(iid: int, _=Depends(auth)):
+    con = db(); inv = con.execute("select * from invoices where id=?", (iid,)).fetchone()
+    if not inv or inv["status"] != "paid": return back("ห้องนี้ยังไม่ได้บันทึกรับชำระ")
+    n, bad = await send_to_room(con, inv, flex_receipt(inv))
+    if not n and not bad: return back(f"ห้อง {inv['room']} ยังไม่มีผู้ผูกไลน์ ไม่ได้ส่ง")
+    return back(f"ส่งใบเสร็จห้อง {inv['room']} {n} ข้อความ" + (f" ส่งไม่สำเร็จ {bad}" if bad else ""))
 
 @app.get("/admin/slip/{sid}/img")
 def slip_img(sid: int, _=Depends(auth)):
