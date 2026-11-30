@@ -178,7 +178,7 @@ def admin(msg: str = "", _=Depends(auth)):
         if not mk: continue
         rows = con.execute("select i.*, (select count(*) from bindings b where b.site=i.site and b.room=i.room and b.status='ok') bound "
                            "from invoices i where site=? and month_key=? order by room", (key, mk)).fetchall()
-        o.append(f"<h3>{esc(s['name'])} งวด{esc(rows[0]['month'])} ({len(rows)} ราย)</h3>"
+        o.append(f"<h3>{esc(s['name'])} งวด{esc(rows[0]['month'])} ({len(rows)} ราย)</h3>" + summary_html(rows, key, mk) +
                  f"<form method=post action=/admin/send/{key}/{mk} onsubmit=\"return confirm('ส่งใบแจ้งหนี้ให้ผู้ที่ลงทะเบียนแล้วทุกห้อง?')\"><button>ส่งใบแจ้งหนี้</button></form>"
                  "<table><tr><th>ห้อง</th><th>ชื่อ</th><th>ยอด</th><th>หมายเหตุ</th><th>ไลน์</th><th>สถานะ</th><th></th></tr>")
         for r in rows:
@@ -190,6 +190,47 @@ def admin(msg: str = "", _=Depends(auth)):
                            f"<form method=post action=/admin/paid/{r['id']} style=display:inline><button>รับชำระ+ส่งใบเสร็จ</button></form>") + "</td></tr>")
         o.append("</table>")
     return page("".join(o))
+
+def summary_html(rows, key, mk):
+    paid = [r for r in rows if r["status"] == "paid"]; due = [r for r in rows if r["status"] != "paid"]
+    t = lambda rs: sum(r["total"] for r in rs)
+    return ("<div style='background:#f1f5f9;padding:10px;border-radius:8px;margin:6px 0'>"
+            f"ชำระแล้ว <b>{len(paid)}</b> ราย · คงเหลือ <b>{len(due)}</b> ราย (จากทั้งหมด {len(rows)} ราย)<br>"
+            f"เก็บได้ <b>{N(t(paid))}</b> บาท · คงค้าง <b>{N(t(due))}</b> บาท (รวม {N(t(rows))} บาท)<br>"
+            f"<a href=/admin/report/{key}/{mk} target=_blank>รายงานสรุป (พิมพ์)</a> · "
+            f"<a href=/admin/report/{key}/{mk}?only=due target=_blank>รายชื่อผู้ค้างชำระ (พิมพ์)</a></div>")
+
+@app.get("/admin/report/{site}/{mk}")
+def report(site: str, mk: int, only: str = "", _=Depends(auth)):
+    if site not in SITES: raise HTTPException(404)
+    rows = db().execute("select * from invoices where site=? and month_key=? order by room", (site, mk)).fetchall()
+    if not rows: raise HTTPException(404)
+    paid = [r for r in rows if r["status"] == "paid"]; due = [r for r in rows if r["status"] != "paid"]
+    show, sm = (due if only == "due" else rows), (lambda rs, k: sum(r[k] for r in rs))
+    title = "รายชื่อผู้ค้างชำระ" if only == "due" else "รายงานสรุปการจัดเก็บค่าธรรมเนียมและค่าสาธารณูปโภค"
+    body = "".join(
+        f"<tr><td>{n}</td><td>{esc(r['room'])}</td><td class=l>{esc(r['name'])}</td><td>{N(r['fee'])}</td><td>{N(r['water'])}</td>"
+        f"<td>{N(r['elec'])}</td><td><b>{N(r['total'])}</b></td><td>{'ชำระแล้ว ' + esc(r['paid_at'] or '') if r['status'] == 'paid' else 'ค้างชำระ'}</td>"
+        f"<td class=l>{esc(r['remark'] or '')}</td></tr>" for n, r in enumerate(show, 1))
+    tot = f"<tr class=t><td colspan=3>รวม {len(show)} ราย</td><td>{N(sm(show,'fee'))}</td><td>{N(sm(show,'water'))}</td><td>{N(sm(show,'elec'))}</td><td>{N(sm(show,'total'))}</td><td colspan=2></td></tr>"
+    foot = "" if only == "due" else (
+        "<div class=g><div><b>สรุปเงินที่จัดเก็บได้และนำส่งกองทุนฯ</b> (เฉพาะรายที่ชำระแล้ว " f"{len(paid)} ราย)<br>"
+        f"1. ค่าธรรมเนียม {N(sm(paid,'fee'))} บาท<br>2. ค่าไฟฟ้าส่วนกลาง {N(sm(paid,'elec'))} บาท<br>3. ค่าน้ำประปา {N(sm(paid,'water'))} บาท<br>"
+        f"<b>รวม {N(sm(paid,'total'))} บาท</b><br>วันที่โอนเงิน ........ / ........ / ........<br>"
+        f"คงค้าง {len(due)} ราย {N(sm(due,'total'))} บาท</div>"
+        "<div>ตรวจแล้วถูกต้อง<br><br>(ลงชื่อ)..................................................<br>(..................................................)<br>"
+        "ตำแหน่ง ..................................................</div></div>")
+    return HTMLResponse(f"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<style>@page{{size:A4 landscape;margin:12mm}}body{{font:13px "Sarabun","Noto Sans Thai",system-ui,sans-serif;margin:12px}}
+h2,h3{{text-align:center;margin:2px}}table{{border-collapse:collapse;width:100%;margin-top:8px}}th,td{{border:1px solid #444;padding:3px 5px;text-align:right}}
+td.l,th{{text-align:left}}th{{background:#eee}}thead{{display:table-header-group}}tr{{page-break-inside:avoid}}tr.t td{{font-weight:700}}
+.g{{display:flex;justify-content:space-between;gap:24px;margin-top:16px;page-break-inside:avoid}}button{{padding:6px 14px;margin-bottom:8px}}
+@media print{{.np{{display:none}}}}</style>
+<button class=np onclick="window.print()">พิมพ์ / บันทึกเป็น PDF</button>
+<h2>{title}</h2><h3>{esc(SITES[site]['name'])} งวดประจำเดือน {esc(rows[0]['month'])}</h3>
+<div style="text-align:right">ข้อมูล ณ วันที่ {today_th()} · ชำระแล้ว {len(paid)} ราย คงเหลือ {len(due)} ราย จากทั้งหมด {len(rows)} ราย</div>
+<table><thead><tr><th>ที่</th><th>ห้อง</th><th>ชื่อ-สกุล</th><th>ค่าธรรมเนียม</th><th>ค่าน้ำประปา</th><th>ค่าไฟฟ้าส่วนกลาง</th><th>รวม</th><th>สถานะ</th><th>หมายเหตุ</th></tr></thead>
+<tbody>{body}{tot}</tbody></table>{foot}""")
 
 @app.post("/admin/upload")
 async def upload(pdf: UploadFile = File(...), _=Depends(auth)):
