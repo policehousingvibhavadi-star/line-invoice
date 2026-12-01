@@ -33,6 +33,9 @@ def db():
       status text default 'pending', unique(site, user_id));
       create table if not exists slips(id integer primary key, site text, room text, user_id text, file text, sha text,
       dup int default 0, invoice_id int, status text default 'pending', created_at text);""")
+    for col in ("slip_until text", "display_name text"):
+        try: c.execute("alter table bindings add column " + col)
+        except sqlite3.OperationalError: pass
     return c
 
 def auth(cr: HTTPBasicCredentials = Depends(basic)):
@@ -63,8 +66,9 @@ def flex_invoice(i):
           {"type": "text", "text": "ชำระภายในวันที่ 5 ของเดือนถัดไป", "size": "xs", "color": "#6b7385"},
           {"type": "text", "text": f"โอนเข้าบัญชี {ACC_NAME}", "size": "sm", "wrap": True},
           {"type": "text", "text": f"{BANK} {ACC_NO}", "size": "sm", "weight": "bold"}]},
-      "footer": {"type": "box", "layout": "vertical", "contents": [{"type": "button", "style": "secondary",
-          "action": {"type": "clipboard", "label": "คัดลอกเลขบัญชี", "clipboardText": ACC_NO}}]}}}
+      "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": [
+          {"type": "button", "style": "secondary", "action": {"type": "clipboard", "label": "คัดลอกเลขบัญชี", "clipboardText": ACC_NO}},
+          {"type": "button", "style": "primary", "color": "#06c755", "action": {"type": "message", "label": "ส่งสลิปโอนเงิน", "text": "ส่งสลิป"}}]}}}
 
 def flex_receipt(i):
     return {"type": "flex", "altText": f"ใบเสร็จรับเงินห้อง {i['room']}", "contents": {"type": "bubble",
@@ -89,7 +93,23 @@ async def push(site, uid, msgs): await line(site, "push", {"to": uid, "messages"
 async def reply(site, tok, msgs): await line(site, "reply", {"replyToken": tok, "messages": msgs})
 T = lambda s: {"type": "text", "text": s}
 
-# ---------- webhook (ผู้พักอาศัยพิมพ์เลขห้องเพื่อผูกไลน์ / พิมพ์ "ยอด" เพื่อดูใบแจ้งหนี้ล่าสุด) ----------
+# ---------- webhook ----------
+# OA ใช้คุยกับลูกบ้านด้วย (สอบถาม/แจ้งซ่อม) โปรแกรมจึงตอบเฉพาะคำสั่งของตัวเอง ข้อความและรูปอื่นปล่อยให้เจ้าหน้าที่ตอบในแชต
+ROOM = re.compile(r"^(?:ห้อง\s*)?(\d{1,2})\s*/\s*(\d{1,3})$")
+ASK_INV = {"ยอด", "ดูยอด", "ขอยอด", "ใบแจ้งหนี้", "แจ้งหนี้"}
+ASK_SLIP = {"ส่งสลิป", "สลิป", "แนบสลิป", "โอนแล้ว"}
+HINT = "หากท่านต้องชำระเงินสดผ่านระบบนี้ พิมพ์เลขห้องอย่างเดียว เช่น 1/002 เพื่อลงทะเบียนรับใบแจ้งหนี้ครับ"
+
+def now_s(minutes=0):
+    return (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%S")
+
+async def profile_name(site, uid):
+    try:
+        async with httpx.AsyncClient(timeout=10) as c:
+            r = await c.get("https://api.line.me/v2/bot/profile/" + uid, headers={"Authorization": "Bearer " + SITES[site]["token"]})
+            return r.json().get("displayName", "") if r.status_code == 200 else ""
+    except (httpx.HTTPError, ValueError): return ""
+
 @app.post("/webhook/{site}")
 async def webhook(site: str, req: Request):
     if site not in SITES or not SITES[site]["secret"]: raise HTTPException(404)
@@ -99,42 +119,45 @@ async def webhook(site: str, req: Request):
     con = db()
     for ev in json.loads(body).get("events", []):
         uid, tok = ev.get("source", {}).get("userId"), ev.get("replyToken")
-        if not uid or not tok: continue
-        if ev["type"] == "follow":
-            await reply(site, tok, [T("สวัสดีครับ พิมพ์เลขที่ห้องของท่าน เช่น 1/002 เพื่อลงทะเบียนรับใบแจ้งหนี้")]); continue
-        if ev["type"] == "message" and ev["message"].get("type") == "image":      # สลิปโอนเงิน
-            b = con.execute("select * from bindings where site=? and user_id=? and status='ok'", (site, uid)).fetchone()
-            if not b:
-                await reply(site, tok, [T("ยังไม่ได้ลงทะเบียนเลขห้อง กรุณาพิมพ์เลขห้อง (เช่น 1/002) ก่อน แล้วส่งสลิปอีกครั้ง")]); continue
-            try: data = await fetch_content(site, ev["message"]["id"])
+        if not uid or not tok or ev["type"] != "message": continue      # ไม่ตอบตอนเพิ่มเพื่อน ใช้ข้อความทักทายของ OA แทน
+        m = ev["message"]
+        bd = con.execute("select * from bindings where site=? and user_id=?", (site, uid)).fetchone()
+        ok = bd is not None and bd["status"] == "ok"
+        unpaid = lambda: con.execute("select * from invoices where site=? and room=? and status='unpaid' order by month_key desc limit 1", (site, bd["room"])).fetchone()
+        if m.get("type") == "image":                                     # นับเป็นสลิปเมื่อกด "ส่งสลิป" ไว้ภายใน 1 ชั่วโมงเท่านั้น
+            if not (ok and bd["slip_until"] and bd["slip_until"] > now_s()): continue
+            try: data = await fetch_content(site, m["id"])
             except httpx.HTTPError:
                 await reply(site, tok, [T("รับรูปไม่สำเร็จ กรุณาส่งสลิปอีกครั้ง")]); continue
             sha = hashlib.sha256(data).hexdigest()
             dup = con.execute("select 1 from slips where sha=?", (sha,)).fetchone() is not None
             os.makedirs(SLIP_DIR, exist_ok=True)
-            fn = f"{site}_{ev['message']['id']}.jpg"
+            fn = f"{site}_{m['id']}.jpg"
             with open(os.path.join(SLIP_DIR, fn), "wb") as f: f.write(data)
-            inv = con.execute("select id from invoices where site=? and room=? and status='unpaid' order by month_key desc limit 1", (site, b["room"])).fetchone()
+            inv = unpaid()
             con.execute("insert into slips(site,room,user_id,file,sha,dup,invoice_id,created_at) values(?,?,?,?,?,?,?,?)",
-                        (site, b["room"], uid, fn, sha, int(dup), inv["id"] if inv else None, today_th())); con.commit()
+                        (site, bd["room"], uid, fn, sha, int(dup), inv["id"] if inv else None, today_th())); con.commit()
             await reply(site, tok, [T("ได้รับสลิปแล้ว รอเจ้าหน้าที่ตรวจสอบและส่งใบเสร็จให้ครับ")]); continue
-        if ev["type"] != "message" or ev["message"].get("type") != "text": continue
-        txt = ev["message"]["text"].strip()
-        m = re.search(r"(\d{1,2})\s*/\s*(\d{1,3})", txt)
-        b = con.execute("select * from bindings where site=? and user_id=?", (site, uid)).fetchone()
-        if m:
-            room = f"{int(m[1])}/{int(m[2]):03d}"
-            if not con.execute("select 1 from invoices where site=? and room=?", (site, room)).fetchone():
-                await reply(site, tok, [T("ไม่พบเลขห้องนี้ในระบบ กรุณาตรวจสอบหรือติดต่อเจ้าหน้าที่")])
+        if m.get("type") != "text": continue
+        txt = m["text"].strip()
+        mm = ROOM.match(txt)
+        if mm:
+            room = f"{int(mm[1])}/{int(mm[2]):03d}"
+            if ok and bd["room"] == room:
+                await reply(site, tok, [T(f"ห้อง {room} ลงทะเบียนเรียบร้อยแล้วครับ")])
             else:
-                con.execute("insert or replace into bindings(site,user_id,room,status) values(?,?,?,'pending')", (site, uid, room)); con.commit()
+                con.execute("insert or replace into bindings(site,user_id,room,status,display_name) values(?,?,?,'pending',?)",
+                            (site, uid, room, await profile_name(site, uid))); con.commit()
                 await reply(site, tok, [T(f"รับคำขอลงทะเบียนห้อง {room} แล้ว รอเจ้าหน้าที่ยืนยันครับ")])
-        elif "ยอด" in txt or "แจ้งหนี้" in txt:
-            inv = b and b["status"] == "ok" and con.execute(
-                "select * from invoices where site=? and room=? order by month_key desc limit 1", (site, b["room"])).fetchone()
-            await reply(site, tok, [flex_invoice(inv)] if inv else [T("ยังไม่ได้ลงทะเบียน หรือรอเจ้าหน้าที่ยืนยัน")])
-        else:
-            await reply(site, tok, [T("พิมพ์เลขห้อง (เช่น 1/002) เพื่อลงทะเบียน หรือพิมพ์ \"ยอด\" เพื่อดูใบแจ้งหนี้ล่าสุด")])
+        elif txt in ASK_INV or txt in ASK_SLIP:
+            if not ok: await reply(site, tok, [T("ยังไม่ได้ลงทะเบียน หรือรอเจ้าหน้าที่ยืนยัน " + HINT)]); continue
+            inv = unpaid()
+            if txt in ASK_INV:
+                await reply(site, tok, [flex_invoice(inv)] if inv else [T("ไม่มียอดค้างชำระ ขอบคุณครับ")])
+            elif not inv: await reply(site, tok, [T("ไม่พบยอดค้างชำระครับ")])
+            else:
+                con.execute("update bindings set slip_until=? where id=?", (now_s(60), bd["id"])); con.commit()
+                await reply(site, tok, [T("ส่งรูปสลิปโอนเงินได้เลยครับ (ภายใน 1 ชั่วโมง)")])
     return PlainTextResponse("ok")
 
 # ---------- หน้าเจ้าหน้าที่ ----------
@@ -148,11 +171,12 @@ back = lambda m: RedirectResponse("/admin?msg=" + quote(m), 303)
 def admin(msg: str = "", _=Depends(auth)):
     con, o = db(), [f"<h2>แจ้งหนี้ผ่านไลน์</h2><p><b>{esc(msg)}</b></p>",
         "<form method=post action=/admin/upload enctype=multipart/form-data><input type=file name=pdf accept=.pdf required> <button>อัปโหลดรายงาน PDF</button></form>"]
-    pend = con.execute("select * from bindings where status='pending'").fetchall()
+    pend = con.execute("select b.*, (select name from invoices i where i.site=b.site and i.room=b.room order by month_key desc limit 1) rname from bindings b where b.status='pending'").fetchall()
     if pend:
         o.append("<h3>คำขอลงทะเบียนรอยืนยัน</h3><p class=w>ตรวจว่าเป็นผู้พักอาศัยห้องนั้นจริงก่อนกดยืนยัน</p><table>")
         for p in pend:
-            o.append(f"<tr><td>{esc(SITES[p['site']]['name'])}</td><td>ห้อง {esc(p['room'])}</td><td>"
+            o.append(f"<tr><td>{esc(SITES[p['site']]['name'])}</td><td>ห้อง {esc(p['room'])}</td><td>ชื่อไลน์: {esc(p['display_name'] or '-')}</td>"
+                     f"<td>ตามรายงาน: {esc(p['rname'] or 'ไม่มีห้องนี้ในรายงาน')}</td><td>"
                      f"<form method=post action=/admin/bind/{p['id']}><button name=ok value=1>ยืนยัน</button> <button name=ok value=0>ปฏิเสธ</button></form></td></tr>")
         o.append("</table>")
     sl = con.execute("select s.*, i.total, i.month, i.name from slips s left join invoices i on i.id=s.invoice_id where s.status='pending' order by s.id").fetchall()
@@ -166,11 +190,12 @@ def admin(msg: str = "", _=Depends(auth)):
                      + ("<br><b class=w>รูปสลิปนี้เคยถูกส่งมาแล้ว ตรวจให้ดี</b>" if p["dup"] else "") + "<br>"
                      + (f"<form method=post action=/admin/slip/{p['id']}/ok style=display:inline><button>ยืนยันรับชำระ+ส่งใบเสร็จ</button></form> " if p["invoice_id"] else "")
                      + f"<form method=post action=/admin/slip/{p['id']}/no style=display:inline><button>ปฏิเสธ</button></form></div></div>")
-    okb = con.execute("select * from bindings where status='ok' order by site, room").fetchall()
+    okb = con.execute("select b.*, (select name from invoices i where i.site=b.site and i.room=b.room order by month_key desc limit 1) rname from bindings b where b.status='ok' order by site, room").fetchall()
     if okb:
         o.append("<h3>ผู้ที่ผูกไลน์แล้ว</h3><table>")
         for p in okb:
-            o.append(f"<tr><td>{esc(SITES[p['site']]['name'])}</td><td>ห้อง {esc(p['room'])}</td><td>"
+            o.append(f"<tr><td>{esc(SITES[p['site']]['name'])}</td><td>ห้อง {esc(p['room'])}</td><td>ชื่อไลน์: {esc(p['display_name'] or '-')}</td>"
+                     f"<td>{esc(p['rname'] or '')}</td><td>"
                      f"<form method=post action=/admin/unbind/{p['id']} onsubmit=\"return confirm('ยกเลิกการผูกไลน์ของห้องนี้?')\"><button>ยกเลิกการผูก</button></form></td></tr>")
         o.append("</table>")
     for key, s in SITES.items():
